@@ -1,0 +1,16 @@
+plist/
+AIML/
+arXiv/
+logs/
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.env
+.venv/
+env/
+venv/
+
+# macOS
+.DS_Store

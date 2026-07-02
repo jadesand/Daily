@@ -1,0 +1,327 @@
+#!/usr/bin/env python3
+"""
+arxiv_digest.py  ·  arXiv paper digest for cosmology research
+──────────────────────────────────────────────────────────────
+Saves to: ~/Documents/Daily/arXiv/YYYY/YYYYMM/YYYYMMDD_arxiv_digest.md
+Cache:    ~/Documents/Daily/arXiv/YYYY/YYYYMM/YYYYMMDD_arxiv_{category}.json
+Index:    ~/Documents/Daily/arXiv/index.md
+
+Usage:
+    python3 arxiv_digest.py              # today
+    python3 arxiv_digest.py 2026-07-01   # specific date
+
+Optional AI-powered paper summaries:
+    export ANTHROPIC_API_KEY=sk-ant-...
+    pip install anthropic
+"""
+
+import json
+import os
+import re
+import sys
+import xml.etree.ElementTree as ET
+import urllib.request
+from datetime import date, datetime, timedelta, timezone
+from html.parser import HTMLParser
+from pathlib import Path
+
+# ── Configuration ──────────────────────────────────────────────────────────────
+
+BASE_DIR   = Path.home() / "Documents/Daily/arXiv"
+CATEGORIES = ["astro-ph.CO", "astro-ph.IM"]
+
+CMB_KEYWORDS = [
+    "CMB", "cosmic microwave background",
+    "CMB-S4", "LiteBIRD", "Simons Observatory",
+    "BICEP", "Keck Array",
+    "Planck",
+    "ACT", "Atacama Cosmology Telescope",
+    "SPT", "South Pole Telescope",
+    "B-mode", "E-mode polarization",
+    "lensing", "delensing",
+    "power spectrum", "angular power",
+    "foreground removal", "component separation",
+    "likelihood", "Fisher forecast",
+    "primordial gravitational wave", "tensor-to-scalar",
+    "spectral distortion", "y-distortion", "mu-distortion",
+    "reionization", "recombination",
+]
+
+# ── Utilities ──────────────────────────────────────────────────────────────────
+
+def http_get(url: str, timeout: int = 25) -> str:
+    req = urllib.request.Request(
+        url, headers={"User-Agent": "arxiv-digest/1.0 (personal research script)"}
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read().decode("utf-8", errors="replace")
+
+
+def first_sentences(text: str, n: int = 2) -> str:
+    clean = " ".join(text.split())
+    parts = re.split(r"(?<=[.!?])\s+", clean)
+    return " ".join(parts[:n])
+
+
+def fmt_authors(authors: list) -> str:
+    if len(authors) <= 3:
+        return ", ".join(authors)
+    return ", ".join(authors[:3]) + " et al."
+
+
+def prev_weekday(d: date) -> date:
+    """Step back one calendar day, skipping weekends."""
+    d -= timedelta(days=1)
+    while d.weekday() >= 5:
+        d -= timedelta(days=1)
+    return d
+
+
+def date_to_path(d: date) -> Path:
+    """Return the YYYY/YYYYMM subdirectory for a given date."""
+    return BASE_DIR / d.strftime("%Y") / d.strftime("%Y%m")
+
+
+# ── arXiv fetching ─────────────────────────────────────────────────────────────
+
+def arxiv_papers_for_date(category: str, d: date) -> list[dict]:
+    ds = d.strftime("%Y%m%d")
+    url = (
+        f"http://export.arxiv.org/api/query?"
+        f"search_query=cat:{category}+AND+submittedDate:[{ds}0000+TO+{ds}2359]"
+        f"&sortBy=submittedDate&sortOrder=descending&max_results=300"
+    )
+    xml_str = http_get(url)
+    root = ET.fromstring(xml_str)
+    ns = {"a": "http://www.w3.org/2005/Atom"}
+    papers = []
+    for entry in root.findall("a:entry", ns):
+        arxiv_id  = entry.find("a:id", ns).text.strip().split("/abs/")[-1]
+        title     = " ".join(entry.find("a:title", ns).text.split())
+        abstract  = " ".join(entry.find("a:summary", ns).text.split())
+        authors   = [a.find("a:name", ns).text for a in entry.findall("a:author", ns)]
+        published = entry.find("a:published", ns).text[:10]
+        papers.append({
+            "id": arxiv_id, "title": title, "abstract": abstract,
+            "authors": authors, "published": published,
+            "url": f"https://arxiv.org/abs/{arxiv_id}",
+        })
+    return papers
+
+
+def fetch_category(category: str, run_date: date) -> tuple:
+    """
+    Return (papers, actual_date). Checks disk cache first, then queries arXiv.
+    Walks back up to 4 previous weekdays if no papers are found for run_date.
+    The cache file is keyed by actual_date (material publish date).
+    """
+    safe_cat = category.replace(".", "-")
+
+    # Walk back to find actual_date before checking cache
+    d = run_date
+    for _ in range(4):
+        cache_path = date_to_path(d) / f"{d.strftime('%Y%m%d')}_arxiv_{safe_cat}.json"
+        if cache_path.exists():
+            papers = json.loads(cache_path.read_text(encoding="utf-8"))
+            print(f"  [{category}] {d}: loaded from disk cache ({len(papers)} papers)", file=sys.stderr)
+            return papers, d
+
+        try:
+            papers = arxiv_papers_for_date(category, d)
+        except Exception as e:
+            print(f"  [{category}] {d}: ⚠ fetch error: {e}", file=sys.stderr)
+            papers = []
+
+        if papers:
+            print(f"  [{category}] {d}: {len(papers)} papers fetched", file=sys.stderr)
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            cache_path.write_text(json.dumps(papers, ensure_ascii=False, indent=2), encoding="utf-8")
+            return papers, d
+
+        next_d = prev_weekday(d)
+        print(f"  [{category}] {d}: no papers found, trying {next_d} ...", file=sys.stderr)
+        d = next_d
+
+    print(f"  [{category}] ⚠ no papers found after 4 attempts", file=sys.stderr)
+    return [], run_date
+
+
+# ── CMB relevance ──────────────────────────────────────────────────────────────
+
+def is_cmb(paper: dict) -> bool:
+    text = (paper["title"] + " " + paper["abstract"]).lower()
+    return any(kw.lower() in text for kw in CMB_KEYWORDS)
+
+
+# ── Paper summarization ────────────────────────────────────────────────────────
+
+def summarize_papers(papers: list[dict]) -> dict:
+    """
+    Returns {arxiv_id: summary_str}.
+    Uses Claude Haiku if ANTHROPIC_API_KEY is set; otherwise falls back to
+    the first 2 sentences of the abstract.
+    """
+    if not os.environ.get("ANTHROPIC_API_KEY"):
+        return {p["id"]: first_sentences(p["abstract"], 2) for p in papers}
+
+    try:
+        import anthropic
+    except ImportError:
+        print("  ⚠ anthropic not installed — falling back to abstract truncation", file=sys.stderr)
+        return {p["id"]: first_sentences(p["abstract"], 2) for p in papers}
+
+    client = anthropic.Anthropic()
+    paper_list = "\n\n".join(
+        f"ID: {p['id']}\nTitle: {p['title']}\nAbstract: {p['abstract'][:700]}"
+        for p in papers
+    )
+    prompt = (
+        "You are assisting a CMB cosmologist scanning today's arXiv papers. "
+        "For each paper, write 1–2 concise sentences summarising the key result or method "
+        "(skip motivation/background). Be specific — mention instruments, techniques, or "
+        "constraints where relevant.\n\n"
+        "Format your response as:\nID: <arxiv_id>\nSummary: <text>\n\n"
+        f"Papers:\n\n{paper_list}"
+    )
+    print(f"  Calling Claude Haiku for {len(papers)} summaries...", file=sys.stderr)
+    try:
+        response = client.messages.create(
+            model="claude-haiku-4-5-20251001",
+            max_tokens=4096,
+            messages=[{"role": "user", "content": prompt}],
+        )
+        summaries = {}
+        current_id = None
+        for line in response.content[0].text.split("\n"):
+            if line.startswith("ID: "):
+                current_id = line[4:].strip()
+            elif line.startswith("Summary: ") and current_id:
+                summaries[current_id] = line[9:].strip()
+                current_id = None
+        for p in papers:
+            if p["id"] not in summaries:
+                summaries[p["id"]] = first_sentences(p["abstract"], 2)
+        return summaries
+    except Exception as e:
+        print(f"  ⚠ Claude summarization failed: {e}", file=sys.stderr)
+        return {p["id"]: first_sentences(p["abstract"], 2) for p in papers}
+
+
+# ── Digest builder ─────────────────────────────────────────────────────────────
+
+def build_digest(run_date: date) -> tuple:
+    """Return (markdown: str, metadata: dict)."""
+    lines = [f"# arXiv Digest — {run_date.strftime('%A, %d %B %Y')}\n"]
+    meta  = {}
+
+    all_papers_by_cat = {}
+    for cat in CATEGORIES:
+        papers, actual_date = fetch_category(cat, run_date)
+        all_papers_by_cat[cat] = (papers, actual_date)
+
+    seen_ids   = set()
+    all_papers = []
+    for papers, _ in all_papers_by_cat.values():
+        for p in papers:
+            if p["id"] not in seen_ids:
+                seen_ids.add(p["id"])
+                all_papers.append(p)
+    summaries = summarize_papers(all_papers)
+
+    for cat in CATEGORIES:
+        papers, actual_date = all_papers_by_cat[cat]
+        cmb_papers   = [p for p in papers if is_cmb(p)]
+        other_papers = [p for p in papers if not is_cmb(p)]
+        meta[cat]    = (len(papers), len(cmb_papers), actual_date)
+
+        lines.append(
+            f"## arXiv: {cat} — {len(papers)} papers  "
+            f"*(submissions: {actual_date})*\n"
+        )
+
+        if not papers:
+            lines.append("*No submissions found for this date.*\n")
+            continue
+
+        if cmb_papers:
+            lines.append("### CMB-relevant ⭐\n")
+            for p in cmb_papers:
+                lines.append(
+                    f"**[arXiv:{p['id']}]({p['url']}) — {p['title']}** ⭐  \n"
+                    f"{fmt_authors(p['authors'])}. {summaries.get(p['id'], '')}\n"
+                )
+
+        if other_papers:
+            n_show = min(len(other_papers), 12)
+            lines.append(f"### Other ({len(other_papers)} papers)\n")
+            for p in other_papers[:n_show]:
+                lines.append(
+                    f"**[arXiv:{p['id']}]({p['url']}) — {p['title']}**  \n"
+                    f"{fmt_authors(p['authors'])}. {summaries.get(p['id'], '')}\n"
+                )
+            if len(other_papers) > n_show:
+                remaining = len(other_papers) - n_show
+                lines.append(
+                    f"*…and {remaining} more. "
+                    f"[Full listing →](https://arxiv.org/list/{cat}/recent)*\n"
+                )
+
+    return "\n".join(lines), meta
+
+
+# ── File I/O ───────────────────────────────────────────────────────────────────
+
+def save_digest(actual_dates: dict, digest: str) -> Path:
+    """Save digest using the earliest actual_date among categories."""
+    d = min(actual_dates.values())
+    out_dir  = date_to_path(d)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_file = out_dir / f"{d.strftime('%Y%m%d')}_arxiv_digest.md"
+    out_file.write_text(digest, encoding="utf-8")
+    return out_file
+
+
+def update_index(run_date: date, meta: dict) -> None:
+    index_path = BASE_DIR / "index.md"
+
+    co_n, co_cmb, co_date = meta.get("astro-ph.CO", (0, 0, run_date))
+    im_n, im_cmb, im_date = meta.get("astro-ph.IM", (0, 0, run_date))
+
+    d = min(co_date, im_date)
+    rel_path = date_to_path(d) / f"{d.strftime('%Y%m%d')}_arxiv_digest.md"
+    date_fmt = d.strftime("%Y-%m-%d")
+
+    new_entry = (
+        f"## [{date_fmt}]({rel_path.relative_to(BASE_DIR)})\n"
+        f"- astro-ph.CO: {co_n} papers ({co_cmb} CMB-relevant ⭐)\n"
+        f"- astro-ph.IM: {im_n} papers ({im_cmb} CMB-relevant ⭐)\n"
+    )
+
+    existing = index_path.read_text(encoding="utf-8") if index_path.exists() else ""
+
+    # Skip if an entry for this date already exists
+    if f"## [{date_fmt}]" in existing:
+        print(f"  index.md already has an entry for {date_fmt}, skipping.", file=sys.stderr)
+        return
+
+    index_path.write_text(new_entry + "\n" + existing, encoding="utf-8")
+    print(f"✓ Updated {index_path}", file=sys.stderr)
+
+
+# ── Entry point ────────────────────────────────────────────────────────────────
+
+def main() -> None:
+    run_date = date.fromisoformat(sys.argv[1]) if len(sys.argv) > 1 else date.today()
+    print(f"Generating arXiv digest for {run_date} ...", file=sys.stderr)
+
+    digest, meta = build_digest(run_date)
+
+    actual_dates = {cat: info[2] for cat, info in meta.items()}
+    out_file = save_digest(actual_dates, digest)
+    print(f"✓ Saved {out_file}", file=sys.stderr)
+
+    update_index(run_date, meta)
+
+
+if __name__ == "__main__":
+    main()
