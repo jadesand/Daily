@@ -19,6 +19,7 @@ import json
 import os
 import re
 import sys
+import time
 import xml.etree.ElementTree as ET
 import urllib.request
 from datetime import date, datetime, timedelta, timezone
@@ -141,6 +142,7 @@ def fetch_category(category: str, run_date: date) -> tuple:
         next_d = prev_weekday(d)
         print(f"  [{category}] {d}: no papers found, trying {next_d} ...", file=sys.stderr)
         d = next_d
+        time.sleep(3)
 
     print(f"  [{category}] ⚠ no papers found after 4 attempts", file=sys.stderr)
     return [], run_date
@@ -215,7 +217,9 @@ def build_digest(run_date: date) -> tuple:
     meta  = {}
 
     all_papers_by_cat = {}
-    for cat in CATEGORIES:
+    for i, cat in enumerate(CATEGORIES):
+        if i > 0:
+            time.sleep(3)
         papers, actual_date = fetch_category(cat, run_date)
         all_papers_by_cat[cat] = (papers, actual_date)
 
