@@ -10,7 +10,9 @@ Usage:
     python3 aiml_digest.py 2026-07-01   # specific date
 """
 
+import os
 import re
+import subprocess
 import sys
 import xml.etree.ElementTree as ET
 import urllib.request
@@ -24,12 +26,28 @@ from pathlib import Path
 BASE_DIR = Path.home() / "Documents/Daily/AIML"
 
 AI_FEEDS = {
-    "MIT Technology Review": "https://www.technologyreview.com/feed/",
-    "Hugging Face Blog":     "https://huggingface.co/blog/feed.xml",
-    "OpenAI":                "https://openai.com/news/rss.xml",
-    "Google Research":       "http://feeds.feedburner.com/blogspot/gJZg",
+    # News & commentary (AI-specific RSS endpoints — no keyword filter needed)
     "The Verge (AI)":        "https://www.theverge.com/rss/ai-artificial-intelligence/index.xml",
+    "Ars Technica (AI)":     "https://feeds.arstechnica.com/arstechnica/index",
+    "VentureBeat (AI)":      "https://venturebeat.com/category/ai/feed/",
+    "Wired (AI)":            "https://www.wired.com/feed/tag/ai/latest/rss",
+    # Research & technical blogs
+    "Hugging Face Blog":     "https://huggingface.co/blog/feed.xml",
+    "Google DeepMind":       "https://deepmind.google/blog/rss.xml",
+    "OpenAI":                "https://openai.com/news/rss.xml",
+    # General feeds — keyword-filtered (see AI_FILTER_FEEDS below)
+    "MIT Technology Review": "https://www.technologyreview.com/feed/",
+    "Google Research":       "http://feeds.feedburner.com/blogspot/gJZg",
 }
+
+# Feeds whose full stream needs AI-keyword filtering before inclusion
+AI_FILTER_FEEDS = {"MIT Technology Review", "Google Research", "Ars Technica (AI)"}
+
+AI_KEYWORDS = [
+    "AI", "artificial intelligence", "machine learning", "deep learning",
+    "language model", "LLM", "neural network", "GPT", "generative",
+    "chatbot", "robotics", "computer vision", "NLP",
+]
 
 # ── Utilities ──────────────────────────────────────────────────────────────────
 
@@ -132,21 +150,136 @@ def rss_items(url: str, max_age_days: int = 1) -> list[dict]:
     return items
 
 
-def fetch_ai_news(max_stories: int = 6) -> list[dict]:
-    all_items, seen = [], set()
+CLAUDE_BIN  = "/opt/homebrew/bin/claude"
+MLX_MODEL   = "mlx-community/Qwen2.5-7B-Instruct-4bit"
+
+
+def _parse_url_summary_response(text: str, items: list[dict]) -> dict:
+    """Parse URL:/Summary: formatted response into {url: summary}, with fallback."""
+    summaries = {}
+    current_url = None
+    for line in text.split("\n"):
+        if line.startswith("URL: "):
+            current_url = line[5:].strip()
+        elif line.startswith("Summary: ") and current_url:
+            summaries[current_url] = line[9:].strip()
+            current_url = None
+    for item in items:
+        if item["url"] not in summaries:
+            summaries[item["url"]] = item["desc"]
+    return summaries
+
+
+def _summarize_with_mlx(prompt: str) -> str:
+    from mlx_lm import load, generate
+    model, tokenizer = load(MLX_MODEL)
+    messages = [{"role": "user", "content": prompt}]
+    text = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+    return generate(model, tokenizer, prompt=text, max_tokens=1024, verbose=False)
+
+
+def summarize_stories(items: list[dict]) -> dict:
+    """
+    Returns {url: summary_str}.
+    Priority: claude CLI → MLX (local) → ANTHROPIC_API_KEY + Haiku → desc fallback.
+    """
+    story_list = "\n\n".join(
+        f"URL: {item['url']}\nTitle: {item['title']}\nSource: {item['source']}\nDescription: {item['desc']}"
+        for item in items
+    )
+    prompt = (
+        "You are summarizing AI/ML news stories for a researcher's daily digest. "
+        "For each story, write 1–2 concise sentences capturing the actual news — "
+        "skip newsletter intros, boilerplate, and generic framing. "
+        "Be direct and specific: mention key numbers, products, or decisions where relevant.\n\n"
+        "Format your response as:\nURL: <url>\nSummary: <text>\n\n"
+        f"Stories:\n\n{story_list}"
+    )
+
+    # ── Option 1: claude CLI (uses Pro account, no separate API key needed) ──────
+    if Path(CLAUDE_BIN).exists():
+        print(f"  Calling claude CLI for {len(items)} summaries...", file=sys.stderr)
+        try:
+            result = subprocess.run(
+                [CLAUDE_BIN, "-p", "--output-format", "text"],
+                input=prompt,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            if result.returncode == 0 and result.stdout.strip():
+                return _parse_url_summary_response(result.stdout, items)
+            print(f"  ⚠ claude CLI failed (rc={result.returncode}): {result.stderr[:200]}", file=sys.stderr)
+        except Exception as e:
+            print(f"  ⚠ claude CLI error: {e}", file=sys.stderr)
+
+    # ── Option 2: MLX local model ─────────────────────────────────────────────────
+    try:
+        print(f"  Calling MLX ({MLX_MODEL}) for {len(items)} summaries...", file=sys.stderr)
+        response = _summarize_with_mlx(prompt)
+        return _parse_url_summary_response(response, items)
+    except Exception as e:
+        print(f"  ⚠ MLX summarization failed: {e}", file=sys.stderr)
+
+    # ── Option 3: Anthropic API key + Haiku ──────────────────────────────────────
+    if os.environ.get("ANTHROPIC_API_KEY"):
+        try:
+            import anthropic
+            client = anthropic.Anthropic()
+            print(f"  Calling Claude Haiku for {len(items)} summaries...", file=sys.stderr)
+            response = client.messages.create(
+                model="claude-haiku-4-5-20251001",
+                max_tokens=2048,
+                messages=[{"role": "user", "content": prompt}],
+            )
+            return _parse_url_summary_response(response.content[0].text, items)
+        except Exception as e:
+            print(f"  ⚠ Claude Haiku summarization failed: {e}", file=sys.stderr)
+
+    # ── Fallback ──────────────────────────────────────────────────────────────────
+    print("  ⚠ No LLM available — using description fallback", file=sys.stderr)
+    return {item["url"]: item["desc"] for item in items}
+
+
+def fetch_ai_news(max_stories: int = 8, max_per_source: int = 2) -> list[dict]:
+    per_source: dict[str, list[dict]] = {}
+    seen = set()
     for source, url in AI_FEEDS.items():
         print(f"  [{source}] ...", file=sys.stderr)
+        source_items = []
         for item in rss_items(url):
+            if source in AI_FILTER_FEEDS:
+                text = (item["title"] + " " + item["desc"]).lower()
+                if not any(kw.lower() in text for kw in AI_KEYWORDS):
+                    continue
             key = item["title"].lower()[:70]
             if key not in seen:
                 seen.add(key)
                 item["source"] = source
-                all_items.append(item)
+                source_items.append(item)
+        source_items.sort(key=lambda x: x.get("pub_dt") or datetime.min.replace(tzinfo=timezone.utc), reverse=True)
+        if source_items:
+            per_source[source] = source_items[:max_per_source]
 
-    all_items.sort(key=lambda x: x.get("pub_dt") or datetime.min.replace(tzinfo=timezone.utc), reverse=True)
-    fetched = all_items[:max_stories]
-    print(f"  {len(fetched)} stories collected", file=sys.stderr)
-    return fetched
+    # Round-robin across sources (most recent first within each) for diversity
+    all_items: list[dict] = []
+    sources = list(per_source.keys())
+    indices = {s: 0 for s in sources}
+    while len(all_items) < max_stories:
+        added = False
+        for source in sources:
+            idx = indices[source]
+            if idx < len(per_source[source]):
+                all_items.append(per_source[source][idx])
+                indices[source] += 1
+                added = True
+                if len(all_items) >= max_stories:
+                    break
+        if not added:
+            break
+
+    print(f"  {len(all_items)} stories collected", file=sys.stderr)
+    return all_items
 
 
 # ── Digest builder ─────────────────────────────────────────────────────────────
@@ -158,10 +291,11 @@ def build_digest(run_date: date) -> tuple:
     news = fetch_ai_news()
 
     if news:
+        summaries = summarize_stories(news)
         for item in news:
             lines.append(
                 f"**[{item['title']}]({item['url']})** — *{item['source']}*  \n"
-                f"{item['desc']}\n"
+                f"{summaries.get(item['url'], item['desc'])}\n"
             )
     else:
         lines.append("*No recent AI/ML news fetched.*\n")
