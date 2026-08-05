@@ -18,6 +18,7 @@ Optional AI-powered paper summaries:
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 import xml.etree.ElementTree as ET
@@ -157,22 +158,39 @@ def is_cmb(paper: dict) -> bool:
 
 # ── Paper summarization ────────────────────────────────────────────────────────
 
+CLAUDE_BIN  = "/opt/homebrew/bin/claude"
+MLX_MODEL   = "mlx-community/Qwen2.5-7B-Instruct-4bit"
+
+
+def _parse_id_summary_response(text: str, papers: list[dict]) -> dict:
+    """Parse ID:/Summary: formatted response into {id: summary}, with fallback."""
+    summaries = {}
+    current_id = None
+    for line in text.split("\n"):
+        if line.startswith("ID: "):
+            current_id = line[4:].strip()
+        elif line.startswith("Summary: ") and current_id:
+            summaries[current_id] = line[9:].strip()
+            current_id = None
+    for p in papers:
+        if p["id"] not in summaries:
+            summaries[p["id"]] = first_sentences(p["abstract"], 2)
+    return summaries
+
+
+def _summarize_with_mlx(prompt: str) -> str:
+    from mlx_lm import load, generate
+    model, tokenizer = load(MLX_MODEL)
+    messages = [{"role": "user", "content": prompt}]
+    text = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+    return generate(model, tokenizer, prompt=text, max_tokens=2048, verbose=False)
+
+
 def summarize_papers(papers: list[dict]) -> dict:
     """
     Returns {arxiv_id: summary_str}.
-    Uses Claude Haiku if ANTHROPIC_API_KEY is set; otherwise falls back to
-    the first 2 sentences of the abstract.
+    Priority: claude CLI → MLX (local) → ANTHROPIC_API_KEY + Haiku → first_sentences fallback.
     """
-    if not os.environ.get("ANTHROPIC_API_KEY"):
-        return {p["id"]: first_sentences(p["abstract"], 2) for p in papers}
-
-    try:
-        import anthropic
-    except ImportError:
-        print("  ⚠ anthropic not installed — falling back to abstract truncation", file=sys.stderr)
-        return {p["id"]: first_sentences(p["abstract"], 2) for p in papers}
-
-    client = anthropic.Anthropic()
     paper_list = "\n\n".join(
         f"ID: {p['id']}\nTitle: {p['title']}\nAbstract: {p['abstract'][:700]}"
         for p in papers
@@ -185,28 +203,50 @@ def summarize_papers(papers: list[dict]) -> dict:
         "Format your response as:\nID: <arxiv_id>\nSummary: <text>\n\n"
         f"Papers:\n\n{paper_list}"
     )
-    print(f"  Calling Claude Haiku for {len(papers)} summaries...", file=sys.stderr)
+
+    # ── Option 1: claude CLI (uses Pro account, no separate API key needed) ──────
+    if Path(CLAUDE_BIN).exists():
+        print(f"  Calling claude CLI for {len(papers)} summaries...", file=sys.stderr)
+        try:
+            result = subprocess.run(
+                [CLAUDE_BIN, "-p", "--output-format", "text"],
+                input=prompt,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            if result.returncode == 0 and result.stdout.strip():
+                return _parse_id_summary_response(result.stdout, papers)
+            print(f"  ⚠ claude CLI failed (rc={result.returncode}): {result.stderr[:200]}", file=sys.stderr)
+        except Exception as e:
+            print(f"  ⚠ claude CLI error: {e}", file=sys.stderr)
+
+    # ── Option 2: MLX local model ─────────────────────────────────────────────────
     try:
-        response = client.messages.create(
-            model="claude-haiku-4-5-20251001",
-            max_tokens=4096,
-            messages=[{"role": "user", "content": prompt}],
-        )
-        summaries = {}
-        current_id = None
-        for line in response.content[0].text.split("\n"):
-            if line.startswith("ID: "):
-                current_id = line[4:].strip()
-            elif line.startswith("Summary: ") and current_id:
-                summaries[current_id] = line[9:].strip()
-                current_id = None
-        for p in papers:
-            if p["id"] not in summaries:
-                summaries[p["id"]] = first_sentences(p["abstract"], 2)
-        return summaries
+        print(f"  Calling MLX ({MLX_MODEL}) for {len(papers)} summaries...", file=sys.stderr)
+        response = _summarize_with_mlx(prompt)
+        return _parse_id_summary_response(response, papers)
     except Exception as e:
-        print(f"  ⚠ Claude summarization failed: {e}", file=sys.stderr)
-        return {p["id"]: first_sentences(p["abstract"], 2) for p in papers}
+        print(f"  ⚠ MLX summarization failed: {e}", file=sys.stderr)
+
+    # ── Option 3: Anthropic API key + Haiku ──────────────────────────────────────
+    if os.environ.get("ANTHROPIC_API_KEY"):
+        try:
+            import anthropic
+            client = anthropic.Anthropic()
+            print(f"  Calling Claude Haiku for {len(papers)} summaries...", file=sys.stderr)
+            response = client.messages.create(
+                model="claude-haiku-4-5-20251001",
+                max_tokens=4096,
+                messages=[{"role": "user", "content": prompt}],
+            )
+            return _parse_id_summary_response(response.content[0].text, papers)
+        except Exception as e:
+            print(f"  ⚠ Claude Haiku summarization failed: {e}", file=sys.stderr)
+
+    # ── Fallback ──────────────────────────────────────────────────────────────────
+    print("  ⚠ No LLM available — using first_sentences fallback", file=sys.stderr)
+    return {p["id"]: first_sentences(p["abstract"], 2) for p in papers}
 
 
 # ── Digest builder ─────────────────────────────────────────────────────────────
@@ -252,7 +292,8 @@ def build_digest(run_date: date) -> tuple:
             for p in cmb_papers:
                 lines.append(
                     f"**[arXiv:{p['id']}]({p['url']}) — {p['title']}** ⭐  \n"
-                    f"{fmt_authors(p['authors'])}. {summaries.get(p['id'], '')}\n"
+                    f"{fmt_authors(p['authors'])}.  \n"
+                    f"{summaries.get(p['id'], '')}\n"
                 )
 
         if other_papers:
@@ -261,7 +302,8 @@ def build_digest(run_date: date) -> tuple:
             for p in other_papers[:n_show]:
                 lines.append(
                     f"**[arXiv:{p['id']}]({p['url']}) — {p['title']}**  \n"
-                    f"{fmt_authors(p['authors'])}. {summaries.get(p['id'], '')}\n"
+                    f"{fmt_authors(p['authors'])}.  \n"
+                    f"{summaries.get(p['id'], '')}\n"
                 )
             if len(other_papers) > n_show:
                 remaining = len(other_papers) - n_show
