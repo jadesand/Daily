@@ -10,6 +10,7 @@ Usage:
     python3 aiml_digest.py 2026-07-01   # specific date
 """
 
+import json
 import os
 import re
 import subprocess
@@ -28,7 +29,6 @@ BASE_DIR = Path.home() / "Documents/Daily/AIML"
 AI_FEEDS = {
     # News & commentary (AI-specific RSS endpoints — no keyword filter needed)
     "The Verge (AI)":        "https://www.theverge.com/rss/ai-artificial-intelligence/index.xml",
-    "Ars Technica (AI)":     "https://feeds.arstechnica.com/arstechnica/index",
     "VentureBeat (AI)":      "https://venturebeat.com/category/ai/feed/",
     "Wired (AI)":            "https://www.wired.com/feed/tag/ai/latest/rss",
     # Research & technical blogs
@@ -38,10 +38,11 @@ AI_FEEDS = {
     # General feeds — keyword-filtered (see AI_FILTER_FEEDS below)
     "MIT Technology Review": "https://www.technologyreview.com/feed/",
     "Google Research":       "http://feeds.feedburner.com/blogspot/gJZg",
+    "Ars Technica":          "https://feeds.arstechnica.com/arstechnica/technology-lab",
 }
 
 # Feeds whose full stream needs AI-keyword filtering before inclusion
-AI_FILTER_FEEDS = {"MIT Technology Review", "Google Research", "Ars Technica (AI)"}
+AI_FILTER_FEEDS = {"MIT Technology Review", "Google Research", "Ars Technica"}
 
 AI_KEYWORDS = [
     "AI", "artificial intelligence", "machine learning", "deep learning",
@@ -189,9 +190,9 @@ def summarize_stories(items: list[dict]) -> dict:
     )
     prompt = (
         "You are summarizing AI/ML news stories for a researcher's daily digest. "
-        "For each story, write 1–2 concise sentences capturing the actual news — "
+        "For each story, write 3–5 sentences capturing the actual news — "
         "skip newsletter intros, boilerplate, and generic framing. "
-        "Be direct and specific: mention key numbers, products, or decisions where relevant.\n\n"
+        "Cover: what happened, who is involved, why it matters, and any key numbers or decisions.\n\n"
         "Format your response as:\nURL: <url>\nSummary: <text>\n\n"
         f"Stories:\n\n{story_list}"
     )
@@ -229,7 +230,7 @@ def summarize_stories(items: list[dict]) -> dict:
             print(f"  Calling Claude Haiku for {len(items)} summaries...", file=sys.stderr)
             response = client.messages.create(
                 model="claude-haiku-4-5-20251001",
-                max_tokens=2048,
+                max_tokens=4096,
                 messages=[{"role": "user", "content": prompt}],
             )
             return _parse_url_summary_response(response.content[0].text, items)
@@ -241,7 +242,17 @@ def summarize_stories(items: list[dict]) -> dict:
     return {item["url"]: item["desc"] for item in items}
 
 
-def fetch_ai_news(max_stories: int = 8, max_per_source: int = 2) -> list[dict]:
+def fetch_ai_news(run_date: date, max_stories: int = 8, max_per_source: int = 2) -> list[dict]:
+    cache_path = date_to_path(run_date) / f"{run_date.strftime('%Y%m%d')}_aiml_items.json"
+
+    if cache_path.exists():
+        print(f"  Loaded from cache ({cache_path.name})", file=sys.stderr)
+        raw = json.loads(cache_path.read_text(encoding="utf-8"))
+        for item in raw:
+            if item.get("pub_dt"):
+                item["pub_dt"] = datetime.fromisoformat(item["pub_dt"])
+        return raw
+
     per_source: dict[str, list[dict]] = {}
     seen = set()
     for source, url in AI_FEEDS.items():
@@ -279,6 +290,15 @@ def fetch_ai_news(max_stories: int = 8, max_per_source: int = 2) -> list[dict]:
             break
 
     print(f"  {len(all_items)} stories collected", file=sys.stderr)
+
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    serializable = [
+        {**item, "pub_dt": item["pub_dt"].isoformat() if item.get("pub_dt") else None}
+        for item in all_items
+    ]
+    cache_path.write_text(json.dumps(serializable, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"  Cached to {cache_path.name}", file=sys.stderr)
+
     return all_items
 
 
@@ -288,7 +308,7 @@ def build_digest(run_date: date) -> tuple:
     """Return (markdown: str, story_count: int)."""
     lines = [f"# AI/ML News Digest — {run_date.strftime('%A, %d %B %Y')}\n"]
 
-    news = fetch_ai_news()
+    news = fetch_ai_news(run_date)
 
     if news:
         summaries = summarize_stories(news)
