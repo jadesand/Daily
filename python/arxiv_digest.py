@@ -163,18 +163,28 @@ MLX_MODEL   = "mlx-community/Qwen2.5-7B-Instruct-4bit"
 
 
 def _parse_id_summary_response(text: str, papers: list[dict]) -> dict:
-    """Parse ID:/Summary: formatted response into {id: summary}, with fallback."""
-    summaries = {}
+    """Parse structured ID:/Field: response into {id: formatted summary}, with fallback."""
+    FIELDS = ("Research question", "Motivation", "Method", "Result")
+    entries: dict[str, dict[str, str]] = {}
     current_id = None
     for line in text.split("\n"):
         if line.startswith("ID: "):
             current_id = line[4:].strip()
-        elif line.startswith("Summary: ") and current_id:
-            summaries[current_id] = line[9:].strip()
-            current_id = None
+            entries.setdefault(current_id, {})
+        elif current_id:
+            for field in FIELDS:
+                if line.startswith(f"{field}: "):
+                    entries[current_id][field] = line[len(field) + 2:].strip()
+    summaries = {}
     for p in papers:
-        if p["id"] not in summaries:
-            summaries[p["id"]] = first_sentences(p["abstract"], 2)
+        pid = p["id"]
+        fields = entries.get(pid, {})
+        if fields:
+            summaries[pid] = "  \n".join(
+                f"**{f}:** {fields[f]}" for f in FIELDS if f in fields
+            )
+        else:
+            summaries[pid] = first_sentences(p["abstract"], 2)
     return summaries
 
 
@@ -197,10 +207,15 @@ def summarize_papers(papers: list[dict]) -> dict:
     )
     prompt = (
         "You are assisting a CMB cosmologist scanning today's arXiv papers. "
-        "For each paper, write 1–2 concise sentences summarising the key result or method "
-        "(skip motivation/background). Be specific — mention instruments, techniques, or "
-        "constraints where relevant.\n\n"
-        "Format your response as:\nID: <arxiv_id>\nSummary: <text>\n\n"
+        "For each paper, fill in the four fields below — one sentence each, no more. "
+        "Be specific: name instruments, datasets, techniques, or constraints where relevant. "
+        "If a field is genuinely not applicable, write N/A.\n\n"
+        "Format your response exactly as:\n"
+        "ID: <arxiv_id>\n"
+        "Research question: <one sentence>\n"
+        "Motivation: <one sentence>\n"
+        "Method: <one sentence>\n"
+        "Result: <one sentence>\n\n"
         f"Papers:\n\n{paper_list}"
     )
 
