@@ -16,8 +16,12 @@ case "${1:-}" in
     LOG="$LOG_DIR/aiml_digest.log"
     exec "$PYTHON" "$SCRIPT_DIR/aiml_digest.py" >> "$LOG" 2>&1
     ;;
+  email)
+    LOG="$LOG_DIR/email_digest.log"
+    exec "$PYTHON" "$SCRIPT_DIR/send_digest.py" >> "$LOG" 2>&1
+    ;;
   *)
-    echo "Usage: $0 arxiv|aiml" >&2
+    echo "Usage: $0 arxiv|aiml|email" >&2
     exit 1
     ;;
 esac
