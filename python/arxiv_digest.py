@@ -86,23 +86,40 @@ def date_to_path(d: date) -> Path:
 
 # ── arXiv fetching ─────────────────────────────────────────────────────────────
 
-def arxiv_papers_for_date(category: str, d: date) -> list[dict]:
-    ds = d.strftime("%Y%m%d")
-    url = (
-        f"http://export.arxiv.org/api/query?"
-        f"search_query=cat:{category}+AND+submittedDate:[{ds}0000+TO+{ds}2359]"
-        f"&sortBy=submittedDate&sortOrder=descending&max_results=300"
-    )
+def arxiv_papers_from_rss(category: str) -> list[dict]:
+    """
+    Fetch today's announced papers via arXiv RSS.
+    RSS reflects announcement date (not submission date), so Monday's feed
+    includes all weekend submissions — unlike the search API.
+    """
+    from email.utils import parsedate_to_datetime
+    url = f"https://rss.arxiv.org/rss/{category}"
     xml_str = http_get(url)
     root = ET.fromstring(xml_str)
-    ns = {"a": "http://www.w3.org/2005/Atom"}
+    ns_dc = "http://purl.org/dc/elements/1.1/"
     papers = []
-    for entry in root.findall("a:entry", ns):
-        arxiv_id  = entry.find("a:id", ns).text.strip().split("/abs/")[-1]
-        title     = " ".join(entry.find("a:title", ns).text.split())
-        abstract  = " ".join(entry.find("a:summary", ns).text.split())
-        authors   = [a.find("a:name", ns).text for a in entry.findall("a:author", ns)]
-        published = entry.find("a:published", ns).text[:10]
+    for item in root.findall(".//item"):
+        link  = (item.findtext("link") or "").strip()
+        title = " ".join((item.findtext("title") or "").split())
+        desc  = " ".join((item.findtext("description") or "").split())
+        pub   = item.findtext("pubDate") or ""
+
+        arxiv_id = link.split("/abs/")[-1] if "/abs/" in link else ""
+        if not arxiv_id or not title:
+            continue
+
+        # Abstract is in <description>; strip the leading "Abstract: " if present
+        abstract = desc.removeprefix("Abstract: ")
+
+        # Authors in <dc:creator>
+        creators = item.findall(f"{{{ns_dc}}}creator")
+        authors  = [c.text.strip() for c in creators if c.text]
+
+        try:
+            published = parsedate_to_datetime(pub).date().isoformat() if pub else ""
+        except Exception:
+            published = ""
+
         papers.append({
             "id": arxiv_id, "title": title, "abstract": abstract,
             "authors": authors, "published": published,
@@ -113,39 +130,39 @@ def arxiv_papers_for_date(category: str, d: date) -> list[dict]:
 
 def fetch_category(category: str, run_date: date) -> tuple:
     """
-    Return (papers, actual_date). Checks disk cache first, then queries arXiv.
-    Walks back up to 4 previous weekdays if no papers are found for run_date.
-    The cache file is keyed by actual_date (material publish date).
+    Return (papers, actual_date). Checks disk cache first, then fetches via RSS.
+    RSS reflects arXiv's announcement date, so Monday's feed includes all weekend
+    submissions. Falls back to the previous weekday's cache if today has no papers.
     """
     safe_cat = category.replace(".", "-")
+    cache_path = date_to_path(run_date) / f"{run_date.strftime('%Y%m%d')}_arxiv_{safe_cat}.json"
 
-    # Walk back to find actual_date before checking cache
-    d = run_date
-    for _ in range(4):
-        cache_path = date_to_path(d) / f"{d.strftime('%Y%m%d')}_arxiv_{safe_cat}.json"
-        if cache_path.exists():
-            papers = json.loads(cache_path.read_text(encoding="utf-8"))
-            print(f"  [{category}] {d}: loaded from disk cache ({len(papers)} papers)", file=sys.stderr)
-            return papers, d
+    if cache_path.exists():
+        papers = json.loads(cache_path.read_text(encoding="utf-8"))
+        print(f"  [{category}] {run_date}: loaded from disk cache ({len(papers)} papers)", file=sys.stderr)
+        return papers, run_date
 
-        try:
-            papers = arxiv_papers_for_date(category, d)
-        except Exception as e:
-            print(f"  [{category}] {d}: ⚠ fetch error: {e}", file=sys.stderr)
-            papers = []
+    try:
+        papers = arxiv_papers_from_rss(category)
+    except Exception as e:
+        print(f"  [{category}] {run_date}: ⚠ RSS fetch error: {e}", file=sys.stderr)
+        papers = []
 
-        if papers:
-            print(f"  [{category}] {d}: {len(papers)} papers fetched", file=sys.stderr)
-            cache_path.parent.mkdir(parents=True, exist_ok=True)
-            cache_path.write_text(json.dumps(papers, ensure_ascii=False, indent=2), encoding="utf-8")
-            return papers, d
+    if papers:
+        print(f"  [{category}] {run_date}: {len(papers)} papers from RSS", file=sys.stderr)
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        cache_path.write_text(json.dumps(papers, ensure_ascii=False, indent=2), encoding="utf-8")
+        return papers, run_date
 
-        next_d = prev_weekday(d)
-        print(f"  [{category}] {d}: no papers found, trying {next_d} ...", file=sys.stderr)
-        d = next_d
-        time.sleep(3)
+    # No papers today (weekend / holiday) — fall back to previous weekday cache
+    prev = prev_weekday(run_date)
+    prev_cache = date_to_path(prev) / f"{prev.strftime('%Y%m%d')}_arxiv_{safe_cat}.json"
+    if prev_cache.exists():
+        papers = json.loads(prev_cache.read_text(encoding="utf-8"))
+        print(f"  [{category}] {run_date}: no RSS papers, using {prev} cache ({len(papers)} papers)", file=sys.stderr)
+        return papers, prev
 
-    print(f"  [{category}] ⚠ no papers found after 4 attempts", file=sys.stderr)
+    print(f"  [{category}] ⚠ no papers found for {run_date} and no prior cache", file=sys.stderr)
     return [], run_date
 
 
@@ -153,7 +170,16 @@ def fetch_category(category: str, run_date: date) -> tuple:
 
 def is_cmb(paper: dict) -> bool:
     text = (paper["title"] + " " + paper["abstract"]).lower()
-    return any(kw.lower() in text for kw in CMB_KEYWORDS)
+    for kw in CMB_KEYWORDS:
+        kw_l = kw.lower()
+        # Use word boundaries for short/uppercase keywords to avoid false matches
+        # (e.g. "ACT" matching "interaction", "SPT" matching "spectral")
+        if len(kw) <= 5 and kw.upper() == kw:
+            if re.search(rf"\b{re.escape(kw_l)}\b", text):
+                return True
+        elif kw_l in text:
+            return True
+    return False
 
 
 # ── Paper summarization ────────────────────────────────────────────────────────
@@ -278,14 +304,29 @@ def build_digest(run_date: date) -> tuple:
         papers, actual_date = fetch_category(cat, run_date)
         all_papers_by_cat[cat] = (papers, actual_date)
 
-    seen_ids   = set()
-    all_papers = []
+    # Collect only papers that will actually appear in the digest:
+    # all CMB-relevant ones, plus up to 12 "Other" per category.
+    N_OTHER_SHOW = 12
+    seen_ids     = set()
+    papers_to_summarize = []
+    papers_to_truncate  = []
     for papers, _ in all_papers_by_cat.values():
+        other_count = 0
         for p in papers:
-            if p["id"] not in seen_ids:
-                seen_ids.add(p["id"])
-                all_papers.append(p)
-    summaries = summarize_papers(all_papers)
+            if p["id"] in seen_ids:
+                continue
+            seen_ids.add(p["id"])
+            if is_cmb(p):
+                papers_to_summarize.append(p)
+            elif other_count < N_OTHER_SHOW:
+                papers_to_summarize.append(p)
+                other_count += 1
+            else:
+                papers_to_truncate.append(p)
+
+    summaries = summarize_papers(papers_to_summarize)
+    for p in papers_to_truncate:
+        summaries[p["id"]] = first_sentences(p["abstract"], 2)
 
     for cat in CATEGORIES:
         papers, actual_date = all_papers_by_cat[cat]
@@ -372,16 +413,18 @@ def update_index(run_date: date, meta: dict) -> None:
 # ── Entry point ────────────────────────────────────────────────────────────────
 
 def main() -> None:
-    run_date = date.fromisoformat(sys.argv[1]) if len(sys.argv) > 1 else date.today()
-    print(f"Generating arXiv digest for {run_date} ...", file=sys.stderr)
+    from digest_logging import capture_log
+    with capture_log("arxiv_digest"):
+        run_date = date.fromisoformat(sys.argv[1]) if len(sys.argv) > 1 else date.today()
+        print(f"Generating arXiv digest for {run_date} ...", file=sys.stderr)
 
-    digest, meta = build_digest(run_date)
+        digest, meta = build_digest(run_date)
 
-    actual_dates = {cat: info[2] for cat, info in meta.items()}
-    out_file = save_digest(actual_dates, digest)
-    print(f"✓ Saved {out_file}", file=sys.stderr)
+        actual_dates = {cat: info[2] for cat, info in meta.items()}
+        out_file = save_digest(actual_dates, digest)
+        print(f"✓ Saved {out_file}", file=sys.stderr)
 
-    update_index(run_date, meta)
+        update_index(run_date, meta)
 
 
 if __name__ == "__main__":
