@@ -10,6 +10,7 @@ Usage:
     python3 aiml_digest.py 2026-07-01   # specific date
 """
 
+import gzip
 import json
 import os
 import re
@@ -27,10 +28,6 @@ from pathlib import Path
 BASE_DIR = Path.home() / "Documents/Daily/AIML"
 
 AI_FEEDS = {
-    # News & commentary (AI-specific RSS endpoints — no keyword filter needed)
-    "The Verge (AI)":        "https://www.theverge.com/rss/ai-artificial-intelligence/index.xml",
-    "VentureBeat (AI)":      "https://venturebeat.com/category/ai/feed/",
-    "Wired (AI)":            "https://www.wired.com/feed/tag/ai/latest/rss",
     # Research & technical blogs
     "Hugging Face Blog":     "https://huggingface.co/blog/feed.xml",
     "Google DeepMind":       "https://deepmind.google/blog/rss.xml",
@@ -38,11 +35,10 @@ AI_FEEDS = {
     # General feeds — keyword-filtered (see AI_FILTER_FEEDS below)
     "MIT Technology Review": "https://www.technologyreview.com/feed/",
     "Google Research":       "http://feeds.feedburner.com/blogspot/gJZg",
-    "Ars Technica":          "https://feeds.arstechnica.com/arstechnica/technology-lab",
 }
 
 # Feeds whose full stream needs AI-keyword filtering before inclusion
-AI_FILTER_FEEDS = {"MIT Technology Review", "Google Research", "Ars Technica"}
+AI_FILTER_FEEDS = {"MIT Technology Review", "Google Research"}
 
 AI_KEYWORDS = [
     "AI", "artificial intelligence", "machine learning", "deep learning",
@@ -57,7 +53,10 @@ def http_get(url: str, timeout: int = 25) -> str:
         url, headers={"User-Agent": "aiml-digest/1.0 (personal research script)"}
     )
     with urllib.request.urlopen(req, timeout=timeout) as r:
-        return r.read().decode("utf-8", errors="replace")
+        data = r.read()
+    if data[:2] == b"\x1f\x8b":  # gzip magic bytes, in case Content-Encoding was mislabeled
+        data = gzip.decompress(data)
+    return data.decode("utf-8", errors="replace")
 
 
 def strip_html(text: str) -> str:
@@ -242,7 +241,8 @@ def summarize_stories(items: list[dict]) -> dict:
     return {item["url"]: item["desc"] for item in items}
 
 
-def fetch_ai_news(run_date: date, max_stories: int = 8, max_per_source: int = 2) -> list[dict]:
+def fetch_ai_news(run_date: date) -> list[dict]:
+    """Fetch and dedup all AI/ML items from every source (uncapped, cached as-is)."""
     cache_path = date_to_path(run_date) / f"{run_date.strftime('%Y%m%d')}_aiml_items.json"
 
     if cache_path.exists():
@@ -270,13 +270,14 @@ def fetch_ai_news(run_date: date, max_stories: int = 8, max_per_source: int = 2)
                 source_items.append(item)
         source_items.sort(key=lambda x: x.get("pub_dt") or datetime.min.replace(tzinfo=timezone.utc), reverse=True)
         if source_items:
-            per_source[source] = source_items[:max_per_source]
+            per_source[source] = source_items
 
     # Round-robin across sources (most recent first within each) for diversity
     all_items: list[dict] = []
     sources = list(per_source.keys())
     indices = {s: 0 for s in sources}
-    while len(all_items) < max_stories:
+    added = True
+    while added:
         added = False
         for source in sources:
             idx = indices[source]
@@ -284,10 +285,6 @@ def fetch_ai_news(run_date: date, max_stories: int = 8, max_per_source: int = 2)
                 all_items.append(per_source[source][idx])
                 indices[source] += 1
                 added = True
-                if len(all_items) >= max_stories:
-                    break
-        if not added:
-            break
 
     print(f"  {len(all_items)} stories collected", file=sys.stderr)
 
@@ -304,11 +301,11 @@ def fetch_ai_news(run_date: date, max_stories: int = 8, max_per_source: int = 2)
 
 # ── Digest builder ─────────────────────────────────────────────────────────────
 
-def build_digest(run_date: date) -> tuple:
+def build_digest(run_date: date, max_stories: int = 8) -> tuple:
     """Return (markdown: str, story_count: int)."""
     lines = [f"# AI/ML News Digest — {run_date.strftime('%A, %d %B %Y')}\n"]
 
-    news = fetch_ai_news(run_date)
+    news = fetch_ai_news(run_date)[:max_stories]
 
     if news:
         summaries = summarize_stories(news)
@@ -356,14 +353,16 @@ def update_index(run_date: date, story_count: int) -> None:
 # ── Entry point ────────────────────────────────────────────────────────────────
 
 def main() -> None:
-    run_date = date.fromisoformat(sys.argv[1]) if len(sys.argv) > 1 else date.today()
-    print(f"Generating AI/ML digest for {run_date} ...", file=sys.stderr)
+    from digest_logging import capture_log
+    with capture_log("aiml_digest"):
+        run_date = date.fromisoformat(sys.argv[1]) if len(sys.argv) > 1 else date.today()
+        print(f"Generating AI/ML digest for {run_date} ...", file=sys.stderr)
 
-    digest, story_count = build_digest(run_date)
-    out_file = save_digest(run_date, digest)
-    print(f"✓ Saved {out_file}", file=sys.stderr)
+        digest, story_count = build_digest(run_date)
+        out_file = save_digest(run_date, digest)
+        print(f"✓ Saved {out_file}", file=sys.stderr)
 
-    update_index(run_date, story_count)
+        update_index(run_date, story_count)
 
 
 if __name__ == "__main__":
